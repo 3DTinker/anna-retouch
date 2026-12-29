@@ -1,0 +1,585 @@
+// Anna Retouch | Skin Detail 2.1 — standalone Photoshop 25+ UXP script
+// File > Scripts > Browse. RGB 8/16. No installation, network or external models.
+// Optional selection limits the group. Select the top finished group to reopen.
+// Automatic detection is heuristic. Inspect the red overlay for false positives.
+// No source photo is saved or flattened by this script.
+"use strict";
+const ps=require("photoshop");
+const ctx=require("uxp").script.executionContext;
+const {app,core,action,imaging,constants:C}=ps;
+const B=C.BlendMode;
+const title="Anna Skin Detail";
+const layerNames={low:"Low | Colour and tone",high:"High | Original texture",boost:"High | Extra texture",repair:"Blemishes | Texture patches",map:"Review only | Detected spots"};
+const sliders=[["repair","Blemish removal"],["boost","High-frequency texture boost"]];
+const presets={Natural:[85,0],Clean:[100,0],Crisp:[95,20],Reset:[0,0]};
+const valueOfSlider = n => Math.min(100,Math.max(0,Math.round(Number(n))));
+function preset(name) {
+  const v={};sliders.forEach(([key],i)=>{v[key]=presets[name][i];});return v;
+}
+let phase="Opening photo";
+function check(){
+  if(ctx.isCancelled) throw new Error("Photoshop cancelled the operation.");
+}
+async function play(desc){
+  check();
+  const [out]=await action.batchPlay([Object.assign({_options:{dialogOptions:"dontDisplay"}},desc)],{});
+  if(!out || out._obj==="error" || out.result<0)
+    throw new Error((out&&out.message)||"Photoshop could not complete "+desc._obj);
+  return out;
+}
+async function selectLayer(l){
+  await play({_obj:"select",_target:[{_ref:"layer",_id:l.id}],makeVisible:false});
+}
+function applyImageDescriptor(lowId, bits) {
+  if (bits !== 8 && bits !== 16) throw new Error("Only 8- and 16-bit RGB images are supported.");
+  return {
+    _obj:"applyImageEvent",
+    with:{
+      _obj:"calculation",
+      to:{_ref:[{_ref:"channel",_enum:"channel",_value:"RGB"},{_ref:"layer",_id:lowId}]},
+      invert:bits===16,
+      calculation:{_enum:"calculationType",_value:bits===16?"add":"subtract"},
+      scale:2,
+      offset:bits===16?0:128,
+      opacity:{_unit:"percentUnit",_value:100},
+      preserveTransparency:false
+    },
+    _options:{dialogOptions:"dontDisplay"}
+  };
+}
+function currentStack(d){
+  if(d.activeLayers.length!==1) return null;
+  const root=d.activeLayers[0];
+  if(root.kind!==C.LayerKind.GROUP || root.id!==d.layers[0].id || !root.name.startsWith(title+" | "))return null;
+  const heal=root.name.endsWith(" | Heal selection");
+  const texture=root.name.endsWith(" | Texture only");
+  const keys=heal?["repair"]:texture?["low","high","boost"]:Object.keys(layerNames);
+  const stack={mix:root};
+  for(const key of keys){
+    const matches=Array.from(root.layers).filter(l=>l.name===layerNames[key]&&l.kind===C.LayerKind.NORMAL);
+    if(matches.length!==1)throw new Error("This group was modified. Adjust its layers in the Layers panel or select a different source.");
+    stack[key]=matches[0];
+  }
+  return stack;
+}
+async function copyAbove(src,anchor,name){
+  await selectLayer(src);
+  const l=await src.duplicate();
+  if(!l || l.id===src.id)throw new Error("Could not create a working copy.");
+  if(l.allLocked)l.allLocked=false;
+  l.name=name;
+  const order=Array.from(app.activeDocument.layers).map(layer=>layer.id);
+  if(order.indexOf(l.id)<0 || order.indexOf(l.id)+1!==order.indexOf(anchor.id))
+    await l.move(anchor,C.ElementPlacement.PLACEBEFORE);
+  l.visible=true;l.blendMode=B.NORMAL;l.opacity=100;
+  return l;
+}
+async function visibleCopy(d){
+  const top=d.layers[0];
+  if(d.layers.length===1 && top.isBackgroundLayer && top.visible)
+    return copyAbove(top,top,layerNames.low);
+  // Stamp the visible result without flattening or changing the input layers.
+  const ids=Array.from(d.layers).map(l=>l.id);
+  await selectLayer(top);
+  const blank=await d.createPixelLayer({name:"Anna | Temporary stamp"});
+  if(d.layers[0].id!==blank.id)await blank.move(top,C.ElementPlacement.PLACEBEFORE);
+  await selectLayer(blank);
+  await play({_obj:"mergeVisible",duplicate:true});
+  const stamp=d.activeLayers[0];
+  if(!stamp || ids.includes(stamp.id) || stamp.kind!==C.LayerKind.NORMAL ||
+     !ids.every(id=>Array.from(d.layers).some(l=>l.id===id)))
+    throw new Error("Could not safely copy the visible photo. Try a flattened duplicate.");
+  if(stamp.id!==blank.id && Array.from(d.layers).some(l=>l.id===blank.id))await blank.delete();
+  if(d.layers[0].id!==stamp.id)await stamp.move(top,C.ElementPlacement.PLACEBEFORE);
+  stamp.name=layerNames.low;
+  return stamp;
+}
+// Native RGB samples. Detect compact departures from surrounding tone at multiple
+// scales, then fill only those regions with nearby, colour-matched texture.
+function scanTile(buf,w,h,n,max,box,opt,origin){
+  const scale=255/max, stride=w+1, area=w*h;
+  const sum=new Float64Array(stride*(h+1));
+  const gray=new Float32Array(area);
+  for(let y=0;y<h;y++){
+    let row=0;
+    for(let x=0;x<w;x++){
+      const i=y*w+x,j=i*n;
+      if(n===4 && buf[j+3]!==max)throw new Error("Use a photograph on an opaque background.");
+      gray[i]=scale*(.25*buf[j]+.60*buf[j+1]+.15*buf[j+2]);
+      // Emphasize localized redness as well as luminance.
+      row+=scale*(-.2*buf[j]+1.03*buf[j+1]+.17*buf[j+2]);
+      sum[(y+1)*stride+x+1]=sum[y*stride+x+1]+row;
+    }
+  }
+  function avg(x,y,k){
+    const a=(y-k)*stride+x-k,b=(y+k+1)*stride+x-k,len=2*k+1;
+    return (sum[b+len]-sum[b]-sum[a+len]+sum[a])/(len*len);
+  }
+  const candidates=[];
+  const radii=[];
+  for(let r=2;r<opt.size;r=Math.max(r+1,Math.round(r*1.55)))radii.push(r);
+  radii.push(opt.size);
+  const dirs=Array.from({length:16},(_,i)=>[Math.cos(i*Math.PI/8),Math.sin(i*Math.PI/8)]);
+  const clamp=(v,a,b)=>Math.max(a,Math.min(b,v));
+  for(const r of radii){
+    const k=Math.max(1,Math.round(.50*r)), step=Math.max(1,Math.floor(.60*r));
+    const ring=Math.ceil(1.84*r),margin=ring+k+1;
+    const off=dirs.filter((_,i)=>i%2===0).map(([u,v])=>[Math.round(u*ring),Math.round(v*ring)]);
+    const sx=margin+(step-(origin.x+margin)%step)%step;
+    const sy=margin+(step-(origin.y+margin)%step)%step;
+    const t=(24-.165*opt.sensitivity)+(r<4?3:0);
+    for(let y=sy;y<h-margin;y+=step)for(let x=sx;x<w-margin;x+=step){
+      const mid=avg(x,y,k);
+      const diff=(avg(x+ring,y,k)+avg(x-ring,y,k)+avg(x,y-ring,k)+avg(x,y+ring,k))*.25-mid;
+      if(Math.abs(diff)<t*.8)continue;
+      const sign=diff>0?1:-1;
+      let lo=1e6,hi=-1e6,tot=0,sq=0,agree=0;
+      let rr=0,gg=0,bb=0;
+      for(let q=0;q<8;q++){
+        const dx=off[q][0],dy=off[q][1],z=sign*(avg(x+dx,y+dy,k)-mid);
+        if(z>t*.48)agree++;
+        if(z<lo)lo=z;if(z>hi)hi=z;tot+=z;sq+=z*z;
+        const idx=((y+dy)*w+x+dx)*n;
+        rr+=buf[idx];gg+=buf[idx+1];bb+=buf[idx+2];
+      }
+      const a=tot/8,dev=Math.sqrt(Math.max(0,sq/8-a*a));
+      if(agree<8 || a<t || lo<a*.32 || hi>2.15*a || dev>Math.min(16,3+a*.36))continue;
+      // In unrestricted scans, skip cool backgrounds, near-black regions and
+      // intensely saturated edges. A selection overrides the colour screen.
+      if(!opt.limited && (rr<gg*.99 || rr<bb*1.015 || gg<bb*.83 || gg<rr*.34 || gg*scale<8*12))continue;
+      const centre=sign*(avg(x,y,Math.max(0,Math.floor(.2*r)))-mid);
+      if(centre < -a*.42 || centre>a*.60)continue;
+      // Check the intermediate contour. A large dark pore cluster inside a
+      // flat field must not absorb neighbouring unrelated detail.
+      let shoulder=0;
+      for(const [dx,dy] of off)shoulder+=sign*(avg(x+Math.round(dx*.50),y+Math.round(dy*.50),k)-mid);
+      if(shoulder/8>a*.96)continue;
+      const score=(a-.85*dev+.25*lo)*Math.pow(r,.11);
+      candidates.push({x,y,r,score});
+    }
+  }
+  candidates.sort((a,b)=>b.score-a.score);
+  const blocked=new Uint8Array(area), accepted=[];
+  // Nonmaximum suppression, also performed in the overlap of neighbouring tiles.
+  for(const p of candidates){
+    const {x,y,r}=p;
+    if(blocked[y*w+x])continue;
+    let clash=false;
+    for(let yy=y-r;yy<=y+r&&!clash;yy+=r)for(let xx=x-r;xx<=x+r;xx+=r)
+      if(blocked[yy*w+xx]){clash=true;break;}
+    if(clash)continue;
+    accepted.push(p);
+    const dist=Math.ceil(r*1.7);
+    for(let yy=Math.max(0,y-dist);yy<=Math.min(h-1,y+dist);yy++)
+      blocked.fill(1,yy*w+Math.max(0,x-dist),yy*w+Math.min(w,x+dist+1));
+  }
+  const outW=box.right-box.left,outH=box.bottom-box.top;
+  let repair=null,map=null,count=0,changed=0;
+  for(const p of accepted){
+    const {x,y,r}=p;
+    const edge=Math.ceil(r*1.6);
+    if(x+edge<box.left||y+edge<box.top||x-edge>=box.right||y-edge>=box.bottom)continue;
+    if(x<edge || x>=w-edge || y<edge || y>=h-edge)continue;
+    const ring=dirs.map(([u,v])=>Math.round(u*edge)+Math.round(v*edge)*w);
+    const pos=y*w+x;
+    let best=null;
+    // Search around the target for an intact donor. Score border mismatch,
+    // interior contrast and gradient continuity before transplanting the patch.
+    for(const factor of [3.65,5.15])for(const [u,v] of dirs){
+      const dx=Math.round(u*r*factor),dy=Math.round(v*r*factor);
+      const xx=x+dx,yy=y+dy;
+      if(xx<edge||yy<edge||xx>=w-edge||yy>=h-edge||blocked[yy*w+xx])continue;
+      const delta=dy*w+dx;
+      let mse=0,mean=0,interior=0;
+      for(const o of ring){
+        const z=gray[pos+o]-gray[pos+delta+o];
+        mean+=z;mse+=z*z;
+      }
+      mean/=ring.length;mse=Math.max(0,mse/ring.length-mean*mean);
+      const inside=pos+delta;
+      const donorLevel=avg(xx,yy,Math.max(1,Math.floor(.8*r)));
+      for(const [a,b] of dirs){
+        const qx=xx+Math.round(a*r*.67),qy=yy+Math.round(b*r*.67);
+        const dz=avg(qx,qy,Math.floor(.25*r))-donorLevel;
+        interior+=dz*dz/16;
+      }
+      const centreContrast=avg(xx,yy,Math.floor(.32*r))-donorLevel;
+      const penalty=mse+.18*mean*mean+interior+.8*centreContrast*centreContrast+factor;
+      if(!best||penalty<best.penalty)best={delta,penalty};
+    }
+    if(!best || best.penalty>520)continue;
+    const gain=[0,0,0];
+    for(const o of ring)for(let c=0;c<3;c++)gain[c]+=(buf[(pos+o)*n+c]-buf[(pos+o+best.delta)*n+c])/16;
+    if(gain.some(v=>Math.abs(v)*scale>46))continue;
+    if(!repair){
+      repair=max===255?new Uint8Array(outW*outH*4):new Uint16Array(outW*outH*4);
+      map=max===255?new Uint8Array(outW*outH*4):new Uint16Array(outW*outH*4);
+    }
+    if(x>=box.left&&x<box.right&&y>=box.top&&y<box.bottom)count++;
+    for(let yy=Math.max(box.top,y-edge);yy<Math.min(box.bottom,y+edge+1);yy++)
+    for(let xx=Math.max(box.left,x-edge);xx<Math.min(box.right,x+edge+1);xx++){
+      const distance=Math.sqrt((xx-x)**2+(yy-y)**2)/r;
+      const t=clamp((1.60-distance)/.65,0,1),alpha=Math.round(max*t*t*(3-2*t));
+      const dst=((yy-box.top)*outW+xx-box.left)*4;
+      if(!alpha||alpha<=repair[dst+3])continue;
+      const src=(yy*w+xx+best.delta)*n;
+      for(let c=0;c<3;c++)repair[dst+c]=clamp(Math.round(buf[src+c]+gain[c]),0,max);
+      repair[dst+3]=alpha;
+      map[dst]=max;map[dst+1]=Math.round(max*37/255);
+      map[dst+2]=Math.round(max*61/255);map[dst+3]=Math.round(235*alpha/255);
+      changed++;
+    }
+  }
+  return {repair,map,count,changed};
+}
+
+// Source and destination are in the SAME document. Do not look up an ICC
+// profile by name. Preserve the native document space and sample depth for
+// both RGBA buffers, including the temporary review overlay.
+async function writeTile(d,l,buf,width,height,left,top,label){
+  const opts={width,height,components:4,colorSpace:"RGB",chunky:true,fullRange:false};
+  phase="Preparing "+label+" pixels";
+  const data=await imaging.createImageDataFromBuffer(buf,opts);
+  try{
+    phase="Writing "+label+" pixels";
+    await imaging.putPixels({documentID:d.id,layerID:l.id,imageData:data,
+      targetBounds:{left,top},replace:false});
+  }finally{data.dispose();}
+}
+async function scanDocument(d,src,repair,map,bits,opt){
+  const x0=Math.max(0,Math.floor(opt.box.left)),y0=Math.max(0,Math.floor(opt.box.top));
+  const x1=Math.min(d.width,Math.ceil(opt.box.right)),y1=Math.min(d.height,Math.ceil(opt.box.bottom));
+  if(x1<=x0||y1<=y0)throw new Error("Select an area within the photo.");
+  const size=opt.size;
+  const pad=Math.ceil(8*size+8), tile=960;
+  let total=0;
+  for(let y=y0;y<y1;y+=tile)for(let x=x0;x<x1;x+=tile){
+    check();
+    const tw=Math.min(tile,x1-x),th=Math.min(tile,y1-y);
+    const left=Math.max(0,x-pad),top=Math.max(0,y-pad);
+    const right=Math.min(d.width,x+tw+pad),bottom=Math.min(d.height,y+th+pad);
+    phase="Reading the photo";
+    const chunk=await imaging.getPixels({documentID:d.id,layerID:src.id,
+      sourceBounds:{left,top,right,bottom},applyAlpha:false});
+    const data=chunk.imageData;
+    try{
+      const w=data.width,h=data.height,n=data.components;
+      if(w!==right-left||h!==bottom-top||(n!==3&&n!==4)||data.componentSize!==bits)
+        throw new Error("The source has empty edges or unsupported channels. Try an opaque RGB copy.");
+      phase="Unpacking photo pixels";
+      const buf=await data.getData({chunky:true,fullRange:false});
+      const box={left:x-left,top:y-top,right:x-left+tw,bottom:y-top+th};
+      phase="Detecting spots";
+      const result=scanTile(buf,w,h,n,bits===8?255:32768,box,opt,{x:left,y:top});
+      total+=result.count;
+      if(result.changed){
+        await writeTile(d,repair,result.repair,tw,th,x,y,"repair");
+        await writeTile(d,map,result.map,tw,th,x,y,"spot map");
+      }
+    }finally{data.dispose();}
+    await new Promise(resolve=>setTimeout(resolve,1));
+  }
+  return total;
+}
+async function buildStack(d,opt){
+  const limited=opt.limited;
+  const heal=opt.mode==="heal",texture=opt.mode==="texture";
+  let saved=null;
+  if(limited){
+    phase="Saving selection";
+    const tag="Anna temp "+Date.now()+"-"+Math.floor(Math.random()*100000);
+    if(Array.from(d.channels).some(c=>c.name===tag))throw new Error("Please retry.");
+    await d.selection.save(tag);
+    saved=d.channels.getByName(tag);
+    if(!saved || saved.name!==tag)throw new Error("Could not preserve your selection.");
+    await d.selection.deselect();
+  }
+  phase="Copying visible photo";
+  const low=await visibleCopy(d);
+  const bounds=low.boundsNoEffects;
+  if(!bounds || bounds.left>0 || bounds.top>0 || bounds.right<d.width || bounds.bottom<d.height)
+    throw new Error("Use a photo covering the canvas, with an opaque background.");
+  const bits=d.bitsPerChannel===C.BitsPerChannelType.SIXTEEN?16:8;
+
+  const radius=opt.radius;
+  const stack={};
+  let ordered,summary;
+  if(heal){
+    // Independent native path. Only the temporary raster copy receives Fill.
+    // Never fall back to an unselected fill if the alpha channel was lost.
+    if(!saved)throw new Error("Circle a single spot with the Lasso first.");
+    phase="Loading the spot selection";
+    await selectLayer(low);
+    await d.selection.load(saved);
+    const area=d.selection.bounds;
+    if(!area || Math.max(area.right-area.left,area.bottom-area.top)>256 ||
+        d.activeLayers.length!==1 || d.activeLayers[0].id!==low.id)
+      throw new Error("Circle one mark with a small selection, then try again.");
+    phase="Healing the selection using Photoshop Fill";
+    await play({_obj:"fill",using:{_enum:"fillContents",_value:"contentAware"},
+      contentAwareColorAdaptationFill:true,opacity:{_unit:"percentUnit",_value:100},
+      mode:{_enum:"blendMode",_value:"normal"}});
+    if(d.selection.bounds)await d.selection.deselect();
+    low.name=layerNames.repair;
+    stack.repair=low;
+    ordered=[low];summary="Heal selection";
+  }else{
+    stack.low=low;
+    phase="Creating the high-frequency layer";
+    const high=stack.high=await copyAbove(low,low,layerNames.high);
+    if(!texture){
+      phase="Creating repair layers";
+      await selectLayer(high);
+      const repair=stack.repair=await d.createPixelLayer({name:layerNames.repair});
+      await selectLayer(repair);
+      const map=stack.map=await d.createPixelLayer({name:layerNames.map});
+      map.visible=false;
+      const count=await scanDocument(d,low,repair,map,bits,opt);
+      summary=(limited?"Selection":"Photo")+" | "+radius+" px | "+count+" found";
+    }else{
+      summary=radius+" px | Texture only";
+    }
+    phase="Separating the low frequencies";
+    await selectLayer(low);
+    await low.applyGaussianBlur(radius);
+    phase="Extracting the high frequencies";
+    await selectLayer(high);
+    await play(applyImageDescriptor(low.id,bits));
+    high.blendMode=B.LINEARLIGHT;
+    const boost=stack.boost=await copyAbove(high,high,layerNames.boost);
+    boost.blendMode=B.LINEARLIGHT;boost.opacity=0;
+    ordered=[stack.map,stack.repair,boost,high,low].filter(Boolean);
+  }
+  phase="Organising editable layers";
+  const name=title+" | "+summary;
+  const mix=await d.createLayerGroup({name,fromLayers:ordered,blendMode:B.NORMAL});
+  mix.blendMode=B.NORMAL;
+  // Make the layer order explicit if Photoshop inserted the new layers differently.
+  for(let i=ordered.length-2;i>=0;i--){
+    const children=Array.from(mix.layers);
+    if(children.findIndex(l=>l.id===ordered[i].id)+1!==children.findIndex(l=>l.id===ordered[i+1].id))
+      await ordered[i].move(ordered[i+1],C.ElementPlacement.PLACEBEFORE);
+  }
+  if(!ordered.every((l,i)=>mix.layers[i]&&mix.layers[i].id===l.id))
+    throw new Error("Layer ordering failed. No result will be committed.");
+  await selectLayer(mix);
+  if(saved){
+    phase="Masking the selected region";
+    await d.selection.load(saved);
+    if(!d.selection.bounds)throw new Error("The selection has no visible pixels.");
+    await play({_obj:"make",new:{_class:"channel"},at:{_ref:"channel",_enum:"channel",_value:"mask"},using:{_enum:"userMaskEnabled",_value:"revealSelection"}});
+    if(d.selection.bounds)await d.selection.deselect();
+    await saved.remove();
+  }
+
+  if(stack.map)stack.map.visible=false;
+  stack.mix=mix;
+  return stack;
+}
+function readStrengths(stack){
+  const v={};
+  for(const [key] of sliders)if(stack[key])v[key]=valueOfSlider(stack[key].opacity);
+  return v;
+}
+function applyStrengths(stack,v,last){
+  check();
+  for(const [key] of sliders){
+    if(!stack[key])continue;
+    if(!Number.isFinite(v[key]))throw new Error("Invalid slider value for "+key);
+    if(!last || last[key]!==v[key])stack[key].opacity=v[key];
+  }
+}
+async function redraw(d){
+  // A redraw request is explicitly addressed to the live document, even while dragging.
+  await core.redrawDocument({documentID:d.id});
+}
+function el(tag,text,styles){
+  const node=document.createElement(tag);
+  if(text!==undefined)node.textContent=text;
+  if(styles)for(const key of Object.keys(styles))node.style[key]=styles[key];
+  return node;
+}
+function dialogUI(){
+  const dlg=el("dialog",undefined,{backgroundColor:"#202125"});
+  const panel=el("div",undefined,{width:"360px",display:"flex",flexDirection:"column",padding:"12px"});
+  dlg.appendChild(panel);
+  panel.appendChild(el("div","ANNA RETOUCH   /   2.1",{color:"#ecc99c",fontWeight:"bold",fontSize:"19px",marginBottom:"5px"}));
+  function note(t,accent=false){
+    const a=el("div",t,{fontSize:"12px",color:accent?"#f1c28c":"#d2d0cc",marginTop:"5px",marginBottom:"7px"});
+    panel.appendChild(a);return a;
+  }
+  function row(){
+    const a=el("div",undefined,{display:"flex",flexDirection:"row",marginTop:"6px",marginBottom:"6px"});
+    panel.appendChild(a);return a;
+  }
+  function button(parent,text,fn,primary=false){
+    const b=el("sp-button",text,{marginRight:"5px"});
+    b.setAttribute("variant",primary?"cta":"secondary");
+    b.addEventListener("click",fn);parent.appendChild(b);return b;
+  }
+  function slider(label,min,max,v,percent=false){
+    const a=el("sp-slider",undefined,{width:"100%",marginTop:"7px"});
+    for(const [key,num] of [["min",min],["max",max],["step",1],["value",v]])a.setAttribute(key,String(num));
+    if(percent)a.setAttribute("value-label","%");
+    const lab=el("sp-label",label,{color:"#f3efe9"});lab.setAttribute("slot","label");
+    a.appendChild(lab);panel.appendChild(a);return a;
+  }
+  async function show(){
+    document.body.appendChild(dlg);
+    try{await dlg.showModal();}
+    catch(e){if(!/escape|dismiss|cancel|closed by user/i.test(String(e&&e.message||e)))throw e;}
+    finally{dlg.remove();}
+  }
+  return {dlg,panel,note,row,button,slider,show};
+}
+async function scanSettings(d){
+  const ui=dialogUI(),box=d.selection.bounds,dim=Math.max(d.width,d.height);
+  const limit=!!box;
+  ui.note(limit?"Only the selected area will be retouched.":"Full photo. Select skin first to protect makeup and jewellery.",true);
+  const sensitivity=ui.slider("Spot sensitivity",0,100,70,true);
+  const size=ui.slider("Largest spot radius (px)",3,36,Math.max(5,Math.min(16,Math.round(dim/500))));
+  const radius=ui.slider("Frequency separation radius (px)",1,36,Math.max(2,Math.min(12,Math.round(dim/750))));
+  ui.note("These settings prepare the scan. Adjust the effect on the photo in the next window.");
+  let choice=null;
+  function pick(mode){
+    choice={mode,radius:Number(radius.value),size:Number(size.value),
+      sensitivity:Number(sensitivity.value),limited:limit,
+      box:box||{left:0,top:0,right:d.width,bottom:d.height}};
+    ui.dlg.close("scan");
+  }
+  const buttons=ui.row();
+  ui.button(buttons,"Cancel",()=>ui.dlg.close("cancel"));
+  ui.button(buttons,"Scan & preview",()=>pick("auto"),true);
+  const small=limit&&Math.max(box.right-box.left,box.bottom-box.top)<=256;
+  ui.note(small?"Skip the scan. Heal selection uses Photoshop Content-Aware Fill on a copy.":"Skip the scan, or lasso one small spot before running to enable Heal selection.");
+  const nativeRow=ui.row();
+  if(small)ui.button(nativeRow,"Heal selection",()=>pick("heal"));
+  ui.button(nativeRow,"Texture only",()=>pick("texture"));
+  await ui.show();
+  return choice;
+}
+function setView(s,mode,v,last){
+  check();
+  const highOnly=mode==="High only",review=mode==="Spot map",original=mode==="Original";
+  const visible=(l,b)=>{if(l&&l.visible!==b)l.visible=b;};
+  visible(s.mix,!original);
+  if(original)return;
+  if(!last || last.mode!==mode){
+    visible(s.map,review);
+    visible(s.repair,!highOnly&&!review);
+    visible(s.boost,!highOnly&&!review);
+    visible(s.low,!highOnly);
+    visible(s.high,true);
+    const target=highOnly?B.NORMAL:B.LINEARLIGHT;
+    if(s.high&&s.high.blendMode!==target)s.high.blendMode=target;
+  }
+  applyStrengths(s,v,last&&last.values);
+}
+async function liveDialog(d,stack,initial,reopen){
+  const ui=dialogUI(),inputs={};
+  ui.note(stack.mix.name.slice(title.length+3),true);
+  const empty=stack.mix.name.endsWith("| 0 found");
+  if(empty)ui.note("No spots found. Cancel and increase sensitivity, or circle one mark and run again. Texture boost is still available.",true);
+  let values={...initial},mode="Preview",closing=false,accept=false,fail=null,muted=false;
+  let dirty=false,active=null,last={mode,values:{...values}};
+  const controls=sliders.filter(([k])=>!!stack[k]);
+  const presetsRow=stack.map&&!empty?ui.row():null;
+  if(presetsRow)for(const key of Object.keys(presets)){
+    ui.button(presetsRow,key,()=>{
+      if(closing)return;
+      values=preset(key);muted=true;
+      for(const [k] of controls)inputs[k].value=values[k];
+      muted=false;queue("Preview");
+    });
+  }
+  for(const [k,label] of controls){
+    const a=ui.slider(label,0,100,values[k],true);inputs[k]=a;
+    if(empty&&k==="repair")a.disabled=true;
+    const slide=()=>{
+      if(closing||muted)return;
+      const v=valueOfSlider(a.value);
+      if(Number.isFinite(v)){values[k]=v;queue("Preview");}
+    };
+    a.addEventListener("input",slide);a.addEventListener("change",slide);
+  }
+  if(stack.high)ui.note("At 0% boost the original fine detail is preserved. Raise the slider to add texture.");
+  else ui.note("Drag Blemish removal to blend the filled spot with the original.");
+  if(stack.map&&!empty)ui.note("Check Spot map for freckles, glitter or makeup you want to keep.");
+  const status=ui.note("Preview · Inspect at 100% zoom.",true);
+  const views=ui.row();
+  for(const key of ["Original","Spot map","High only"]){
+    if((key==="Spot map"&&!stack.map)||(key==="High only"&&!stack.high))continue;
+    const button=ui.button(views,key,()=>queue(mode===key?"Preview":key));
+    if(key==="Spot map"&&empty)button.disabled=true;
+  }
+  ui.note("Tap the same view again to return to Preview. Apply always saves the retouched view.");
+  const actions=ui.row();
+  ui.button(actions,"Cancel",()=>{closing=true;ui.dlg.close("cancel");});
+  ui.button(actions,"Apply",()=>{if(!fail){closing=true;accept=true;ui.dlg.close("apply");}},true);
+  const messages={"Original":"Original · All edits hidden.","Spot map":"Red shows candidate patches inside the mask.","High only":"High only · Original fine detail on neutral gray.","Preview":"Preview · Inspect at 100% zoom."};
+  async function drain(){
+    while(!closing&&dirty){
+      dirty=false;
+      const next={mode,values:{...values}};
+      setView(stack,next.mode,next.values,last);last=next;
+      status.textContent=messages[next.mode];
+      try{await redraw(d);}catch(e){status.textContent="Photoshop delayed the refresh. Release the slider.";}
+      if(dirty&&!closing)await new Promise(resolve=>setTimeout(resolve,24));
+    }
+  }
+  function queue(nextMode){
+    if(closing||fail)return;
+    mode=nextMode;dirty=true;
+    if(active)return;
+    active=drain().catch(e=>{fail=e;closing=true;try{ui.dlg.close("error");}catch(ignore){}})
+      .finally(()=>{active=null;if(!closing&&dirty)queue(mode);});
+  }
+  try{await ui.show();}finally{closing=true;if(active)await active;}
+  if(fail)throw fail;
+  if(!accept)return false;
+  setView(stack,"Preview",values,null);
+  await selectLayer(stack.mix);return true;
+}
+async function run(){
+  let history=null,info="",scanning=false;
+  try{
+    if(parseInt(app.version,10)<25)throw new Error("Use Photoshop 2024 (25.0) or newer.");
+    if(!app.documents.length)throw new Error("Open an RGB photograph first.");
+    const d=app.activeDocument;
+    if(d.mode!==C.DocumentMode.RGB || ![C.BitsPerChannelType.EIGHT,C.BitsPerChannelType.SIXTEEN].includes(d.bitsPerChannel))
+      throw new Error("Use an RGB image at 8 or 16 Bits/Channel.");
+    if(d.artboards&&d.artboards.length)throw new Error("Use a document without artboards.");
+    info="Photoshop "+app.version+" / RGB "+(d.bitsPerChannel===C.BitsPerChannelType.SIXTEEN?16:8)+"-bit";
+    const limited=!!d.selection.bounds;
+    const existing=limited?null:currentStack(d);
+    phase="Choosing detection settings";
+    const opt=existing?null:await scanSettings(d);
+    if(!existing&&!opt)return;
+    history=await ctx.hostControl.suspendHistory({documentID:d.id,name:title});
+    scanning=!!opt&&opt.mode==="auto";
+    const stack=existing||await buildStack(d,opt);
+    scanning=false;
+    const initial=existing?readStrengths(stack):stack.map?preset("Natural"):
+      stack.boost?{boost:15}:{repair:100};
+    phase="Starting live preview";
+    stack.mix.visible=true;
+    setView(stack,"Preview",initial,null);
+    try{await redraw(d);}catch(e){console.warn("Initial refresh:",e);}
+    phase="Updating live preview";
+    const keep=await liveDialog(d,stack,initial,!!existing);
+    check();
+    phase=keep?"Applying changes":"Restoring original";
+    await ctx.hostControl.resumeHistory(history,keep);
+    history=null;
+  }catch(e){
+    let message=title+" 2.1 — "+phase+"\n"+String(e&&e.message||e)+"\n"+info;
+    if(scanning && (/26120|unknown colou?r profile/i.test(message)||Number(e&&e.code)===-26120))
+      message+="\nKeep your current colour settings. Lasso one small spot and rerun with Heal selection, or choose Texture only. Both skip the scan.";
+    if(history!==null){
+      try{await ctx.hostControl.resumeHistory(history,false);}
+      catch(err){message+="\nCould not confirm rollback. Inspect Layers and undo if needed.";}
+    }
+    if(!ctx.isCancelled)await core.showAlert({message});
+  }
+}
+await run();
